@@ -1,0 +1,176 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>SmartHatch Pro</title>
+<style>
+:root{--bg:#0b140f;--card:#131f18;--line:#25352a;--txt:#f2f1e8;--mute:#93a296;--amb:#ffb300;--ok:#43c66f;--bad:#e5483f;--blue:#22b8d6}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--txt);font:16px/1.4 system-ui,sans-serif;overflow-x:hidden}
+header{position:sticky;top:0;background:var(--bg);border-bottom:1px solid var(--line);padding:12px 16px;display:flex;justify-content:space-between;gap:8px;z-index:2}
+main{padding:12px 16px 96px;max-width:560px;margin:auto}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:16px;margin-bottom:12px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.grid .card{margin:0 0 4px}
+.big{font-size:30px;font-weight:700}.mute{color:var(--mute);font-size:13px}h2{margin:4px 0 12px;font-size:20px}
+button,input,select{font:inherit;border-radius:12px;border:1px solid var(--line);background:#1b2a20;color:var(--txt);padding:11px 14px;min-width:0}
+input,select{width:100%;margin:4px 0 10px}button.p{background:var(--amb);color:#1a1200;border:0;font-weight:700}button.d{background:var(--bad);border:0}
+.row{display:flex;gap:8px;flex-wrap:wrap}
+nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:var(--card);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
+nav button{flex:1;background:none;border:0;border-radius:0;padding:14px 2px;font-size:12px;color:var(--mute)}nav button.on{color:var(--amb);border-top:2px solid var(--amb)}
+.fwd{animation:f .28s ease}.back{animation:b .28s ease}
+@keyframes f{from{opacity:0;transform:translateX(40px)}}@keyframes b{from{opacity:0;transform:translateX(-40px)}}
+.alarm{border-color:var(--bad);background:#2a1512}.demo{background:#3a2c05;color:var(--amb);text-align:center;padding:6px;font-size:13px}
+</style></head><body>
+<header><b>🥚 SmartHatch Pro 2</b><span id="who" class="mute"></span></header>
+<div id="demo"></div><main id="main"></main><nav id="nav"></nav>
+<script>
+const SPECIES={Chicken:21,Quail:18,Duck:28,Turkey:28};
+const PAGES=['Home','Batch','Tasks','Alerts','Control'];
+const TASKS=['Top up water tray','Check temperature with a separate thermometer','Confirm eggs are turning','Check ventilation holes are clear','Check backup battery'];
+const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}};
+const S=load('sh2',{users:[],batch:null,candles:[],done:{},log:[],alerts:[],host:'192.168.4.1',demo:true,set:{t:37.6,h:55}});
+const save=()=>{try{localStorage.setItem('sh2',JSON.stringify(S))}catch{}};
+const esc=s=>String(s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const $=id=>document.getElementById(id);
+let user=null,page='Home',live=null,fails=0,audio;
+const log=m=>{S.log.unshift({t:Date.now(),by:user?user.name:'system',m});S.log.length=Math.min(S.log.length,200);save()};
+const day=()=>S.batch?Math.floor((new Date().setHours(0,0,0,0)-new Date(S.batch.start).setHours(0,0,0,0))/864e5)+1:0;
+const lockDay=()=>SPECIES[S.batch.species]-2;
+const target=()=>({t:S.set.t,h:S.batch&&day()>=lockDay()?65:S.set.h});
+
+async function api(path,data){
+  const c=new AbortController(),timer=setTimeout(()=>c.abort(),3000);
+  try{const r=await fetch('http://'+S.host+path,{signal:c.signal,method:data?'POST':'GET',body:data?new URLSearchParams(data):undefined});
+    if(!r.ok)throw Error(r.status);return await r.json()}finally{clearTimeout(timer)}
+}
+async function send(path,data,what){
+  if(S.demo){log('DEMO: '+what);alert('Demo mode: nothing was sent to an incubator.');return false}
+  try{await api(path,data||{x:1});log(what);return true}catch{alert('Incubator not reached. Nothing changed.');return false}
+}
+function syncBatch(){
+  const d=S.batch?{elapsed:Math.max(0,Math.floor((Date.now()-S.batch.start)/1000)),lock:lockDay()}:{};
+  return send('/set',{t:S.set.t,h:S.set.h,...d},'Sent settings to incubator');
+}
+function raise(msg){
+  const last=S.alerts.find(a=>a.msg===msg);
+  if(last&&(!last.ack||Date.now()-last.ack<3e5))return;
+  S.alerts.unshift({msg,t:Date.now(),ack:0});S.alerts.length=Math.min(S.alerts.length,50);save();
+  if(page==='Alerts'&&user)render();
+}
+function beep(){
+  if(!S.alerts.some(a=>!a.ack))return;
+  navigator.vibrate&&navigator.vibrate([400,200,400]);
+  if(audio){const o=audio.createOscillator();o.frequency.value=880;o.connect(audio.destination);o.start();o.stop(audio.currentTime+.4)}
+}
+async function poll(){
+  if(S.demo){const g=target();live={t:g.t+(Math.random()-.5)*.2,h:g.h+(Math.random()-.5)*2,heater:1,turns:2,auto:1,fault:0}}
+  else{try{live=await api('/status');fails=0}catch{live=null;if(++fails>=3&&user)raise('Incubator not responding')}
+    if(live){if(live.fault)raise('Temperature sensor fault: check incubator now');
+      else if(live.t>=38.3)raise('TOO HOT: check incubator now');
+      else if(live.t<36.8)raise('Too cold: check heater and power')}}
+  $('readings')&&($('readings').innerHTML=readings());
+  setTimeout(poll,3000);
+}
+function readings(){
+  if(!live||live.fault)return '<div class="card alarm">No reading from the incubator</div>';
+  const g=target();
+  return `<div class="grid"><div class="card"><div class="mute">Temperature</div><div class="big">${live.t.toFixed(1)}°C</div><div class="mute">Target ${g.t}</div></div>
+  <div class="card"><div class="mute">Humidity</div><div class="big">${live.h.toFixed(0)}%</div><div class="mute">Target ${g.h}</div></div>
+  <div class="card"><div class="mute">Heater</div><div class="big">${live.heater?'ON':'OFF'}</div></div>
+  <div class="card"><div class="mute">Turns since power on</div><div class="big">${live.turns}</div><div class="mute">${live.auto?'Auto':'Turner STOPPED'}</div></div></div>`;
+}
+const boss=()=>user.role==='Manager';
+const V={
+Home(){
+  if(!S.batch)return `<div class="card">No batch yet. A manager can start one on the Batch page.</div><div id="readings">${readings()}</div>`;
+  const n=SPECIES[S.batch.species],d=day();
+  return `<div class="card"><div class="mute">${esc(S.batch.species)} batch</div><div class="big">Day ${d} of ${n}</div>
+  <progress max="${n}" value="${d}" style="width:100%"></progress><div class="mute">${d>n?'Past hatch day':d>=lockDay()?'Lockdown: do not open, turning off':'Lockdown starts day '+lockDay()}</div></div><div id="readings">${readings()}</div>`;
+},
+Batch(){
+  const b=S.batch;let h='<h2>Batch</h2>';
+  if(b){const out=S.candles.reduce((s,c)=>s+c.clear+c.dead,0);
+    h+=`<div class="card"><div class="big">${b.eggs-out} / ${b.eggs}</div><div class="mute">eggs still developing</div></div>
+    <div class="card"><b>Record candling (day ${day()})</b><input id="clear" type="number" min="0" placeholder="Clear (infertile) eggs removed"><input id="dead" type="number" min="0" placeholder="Dead embryos removed"><button class="p" data-a="candle">Save</button>
+    ${S.candles.map(c=>`<div class="mute">Day ${c.day}: ${c.clear} clear, ${c.dead} dead, by ${esc(c.by)}</div>`).join('')}</div>`}
+  if(boss())h+=`<div class="card"><b>Start new batch</b><select id="sp">${Object.keys(SPECIES).map(s=>`<option>${s}</option>`).join('')}</select><input id="eggs" type="number" min="1" placeholder="Eggs loaded"><label class="mute">Date set<input id="date" type="date"></label><button class="p" data-a="newbatch">Start batch</button></div>`;
+  return h;
+},
+Tasks(){
+  const k=new Date().toDateString(),done=S.done[k]||{};
+  return '<h2>Today\'s checklist</h2>'+TASKS.map((t,i)=>`<div class="card" data-a="task" data-i="${i}">${done[i]?'✅':'⬜'} ${t}${done[i]?`<div class="mute">${esc(done[i])}</div>`:''}</div>`).join('');
+},
+Alerts(){
+  return '<h2>Alerts</h2>'+(S.alerts.map((a,i)=>`<div class="card ${a.ack?'':'alarm'}">${esc(a.msg)}<div class="mute">${new Date(a.t).toLocaleString()}</div>${a.ack?`<div class="mute">Acknowledged by ${esc(a.by)}</div>`:`<button data-a="ack" data-i="${i}">Acknowledge</button>`}</div>`).join('')||'<div class="card">No alerts</div>')+
+  '<h2>Activity log</h2><div class="card">'+S.log.slice(0,30).map(l=>`<div class="mute">${new Date(l.t).toLocaleString()} · ${esc(l.by)}: ${esc(l.m)}</div>`).join('')+'</div>';
+},
+Control(){
+  let h=`<h2>Control</h2><div class="card"><div class="row"><button data-a="turn">Turn eggs now</button><button class="d" data-a="stop">Stop turner</button><button data-a="resume">Resume turner</button></div></div>`;
+  if(boss())h+=`<div class="card"><b>Targets</b><label class="mute">Temperature °C (37.0 to 38.0)<input id="t" type="number" step="0.1" value="${S.set.t}"></label><label class="mute">Humidity % before lockdown (40 to 70)<input id="h" type="number" value="${S.set.h}"></label><button class="p" data-a="targets">Save and send</button></div>
+  <div class="card"><b>Connection</b><input id="host" value="${esc(S.host)}"><label class="mute">Mode<select id="mode"><option value="1" ${S.demo?'selected':''}>Demo (simulated readings)</option><option value="0" ${S.demo?'':'selected'}>Real incubator</option></select></label><button class="p" data-a="conn">Save and sync</button></div>
+  <div class="card"><b>Add operator</b><input id="name" placeholder="Name"><input id="pin" type="password" inputmode="numeric" placeholder="PIN (4+ digits)"><button data-a="adduser">Add</button></div>`;
+  return h+'<button data-a="logout">Log out</button>';
+}};
+function loginView(){
+  const first=!S.users.length;
+  return `<div class="card"><h2>${first?'Create manager account':'Log in'}</h2>${first?'<input id="name" placeholder="Your name">':`<select id="name">${S.users.map(u=>`<option>${esc(u.name)}</option>`).join('')}</select>`}<input id="pin" type="password" inputmode="numeric" placeholder="PIN (4+ digits)"><button class="p" data-a="login">Continue</button></div>`;
+}
+function render(anim){
+  const m=$('main');m.innerHTML=user?V[page]():loginView();
+  m.className='';if(anim){void m.offsetWidth;m.className=anim}
+  $('who').textContent=user?user.name+' · '+user.role:'';
+  $('demo').innerHTML=S.demo?'<div class="demo">DEMO MODE: readings are simulated</div>':'';
+  $('nav').innerHTML=user?PAGES.map(p=>`<button data-p="${p}" class="${p===page?'on':''}">${p}</button>`).join(''):'';
+}
+function go(p,push=true){
+  const dir=PAGES.indexOf(p)>=PAGES.indexOf(page)?'fwd':'back';
+  if(p===page)return;page=p;if(push)history.pushState({p},'');render(dir);scrollTo(0,0);
+}
+onpopstate=e=>{if(user)go(e.state?.p||'Home',false)};
+const A={
+login(){
+  const name=$('name').value.trim(),pin=$('pin').value;
+  if(!name||!/^\d{4,}$/.test(pin))return alert('Enter a name and a PIN of 4 or more digits.');
+  if(!S.users.length)S.users.push({name,pin,role:'Manager'});
+  const u=S.users.find(u=>u.name===name&&u.pin===pin);if(!u)return alert('Wrong PIN');
+  user=u;page='Home';history.replaceState({p:'Home'},'');log('Logged in');render('fwd');
+},
+logout(){log('Logged out');user=null;render('back')},
+adduser(){
+  const name=$('name').value.trim(),pin=$('pin').value;
+  if(!name||!/^\d{4,}$/.test(pin)||S.users.some(u=>u.name===name))return alert('Use a new name and a PIN of 4 or more digits.');
+  S.users.push({name,pin,role:'Operator'});log('Added operator '+name);render();
+},
+async newbatch(){
+  const eggs=+$('eggs').value,v=$('date').value,start=v?new Date(v+'T00:00').getTime():Date.now();
+  if(!(eggs>0&&Number.isInteger(eggs))||start>Date.now())return alert('Enter the egg count and a date that is not in the future.');
+  if(S.batch&&!confirm('Replace the current batch and its candling records?'))return;
+  S.batch={species:$('sp').value,eggs,start};S.candles=[];log('Started '+S.batch.species+' batch, '+eggs+' eggs');
+  if(!S.demo)await syncBatch();render();
+},
+candle(){
+  const clear=+$('clear').value||0,dead=+$('dead').value||0,left=S.batch.eggs-S.candles.reduce((s,c)=>s+c.clear+c.dead,0);
+  if(clear<0||dead<0||!Number.isInteger(clear)||!Number.isInteger(dead)||clear+dead>left)return alert('Check the numbers.');
+  S.candles.push({day:day(),clear,dead,by:user.name});log('Candling: '+clear+' clear, '+dead+' dead');render();
+},
+task(el){
+  const k=new Date().toDateString(),d=S.done[k]||={},i=el.dataset.i;
+  if(d[i])return;d[i]=user.name+', '+new Date().toLocaleTimeString();log('Done: '+TASKS[i]);render();
+},
+ack(el){const a=S.alerts[el.dataset.i];a.ack=Date.now();a.by=user.name;log('Acknowledged: '+a.msg);render()},
+turn(){send('/turn',null,'Turned eggs')},
+stop(){send('/stop',null,'Stopped turner')},
+resume(){send('/resume',null,'Resumed turner')},
+async targets(){
+  const t=+$('t').value,h=+$('h').value;
+  if(!(t>=37&&t<=38&&h>=40&&h<=70))return alert('Outside the allowed range.');
+  S.set={t,h};save();await syncBatch();render();
+},
+async conn(){
+  S.host=$('host').value.trim();S.demo=$('mode').value==='1';fails=0;live=null;S.alerts=[];log(S.demo?'Switched to demo':'Switched to real incubator');
+  if(!S.demo)await syncBatch();render();
+}};
+document.addEventListener('click',e=>{
+  try{audio||=new AudioContext()}catch{}
+  const p=e.target.closest('[data-p]'),a=e.target.closest('[data-a]');
+  if(p)go(p.dataset.p);else if(a)A[a.dataset.a](a);
+});
+render();poll();setInterval(beep,4000);
+</script></body></html>
